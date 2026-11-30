@@ -2,6 +2,7 @@ const fs = require('fs');
 const path = require('path');
 const Database = require('better-sqlite3');
 const seed = require('./seed-data');
+const { hashPassword } = require('./password');
 
 const dataDir = path.join(__dirname, '..', 'data');
 fs.mkdirSync(dataDir, { recursive: true });
@@ -89,6 +90,21 @@ function initSchema() {
       created_at TEXT DEFAULT (datetime('now'))
     );
 
+    CREATE TABLE IF NOT EXISTS users (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      email TEXT UNIQUE NOT NULL,
+      password_hash TEXT NOT NULL,
+      created_at TEXT DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS sessions (
+      token TEXT PRIMARY KEY,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      created_at TEXT DEFAULT (datetime('now')),
+      expires_at TEXT NOT NULL
+    );
+
     CREATE TABLE IF NOT EXISTS order_items (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
@@ -161,7 +177,23 @@ function seedIfEmpty() {
   tx();
 }
 
+function migrate() {
+  const cols = db.prepare('PRAGMA table_info(orders)').all().map(c => c.name);
+  if (!cols.includes('user_id')) {
+    db.exec('ALTER TABLE orders ADD COLUMN user_id INTEGER REFERENCES users(id)');
+  }
+}
+
+function seedUsersIfEmpty() {
+  const count = db.prepare('SELECT COUNT(*) AS c FROM users').get().c;
+  if (count > 0) return;
+  db.prepare('INSERT INTO users (name, email, password_hash) VALUES (?, ?, ?)')
+    .run('Демо Пользователь', 'demo@rechords.ru', hashPassword('demo1234'));
+}
+
 initSchema();
+migrate();
 seedIfEmpty();
+seedUsersIfEmpty();
 
 module.exports = db;

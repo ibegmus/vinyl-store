@@ -255,6 +255,16 @@ function initChrome() {
   });
 
   initCheckout();
+
+  document.addEventListener('auth:change', e => {
+    const user = e.detail && e.detail.user;
+    const form = document.getElementById('checkoutForm');
+    if (!form || !user) return;
+    const name = form.elements.name;
+    const email = form.elements.email;
+    if (name && !name.value.trim()) name.value = user.name;
+    if (email && !email.value.trim()) email.value = user.email;
+  });
 }
 
 async function initCheckout() {

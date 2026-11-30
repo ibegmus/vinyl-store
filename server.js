@@ -1,6 +1,19 @@
 const express = require('express');
 const path = require('path');
 const db = require('./src/db');
+const {
+  COOKIE_NAME,
+  parseCookies,
+  getSessionUser,
+  createSession,
+  destroySession,
+  setSessionCookie,
+  clearSessionCookie,
+  publicUser,
+  findUserByEmail,
+  verifyUserPassword
+} = require('./src/auth');
+const { hashPassword } = require('./src/password');
 
 const app = express();
 const PORT = process.env.PORT || 3001;
@@ -43,6 +56,83 @@ function getReviews(albumId) {
 app.get('/api/health', (req, res) => {
   res.json({ status: 'ok', time: new Date().toISOString() });
 });
+
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+
+app.post('/api/register', (req, res) => {
+  const name = String(req.body.name || '').trim();
+  const email = String(req.body.email || '').trim().toLowerCase();
+  const password = String(req.body.password || '');
+
+  if (name.length < 2 || name.length > 60) return res.status(400).json({ error: 'Имя должно быть от 2 до 60 символов' });
+  if (!EMAIL_RE.test(email)) return res.status(400).json({ error: 'Введите корректный email' });
+  if (password.length < 6 || password.length > 72) return res.status(400).json({ error: 'Пароль должен быть от 6 до 72 символов' });
+
+  if (findUserByEmail(email)) return res.status(409).json({ error: 'Такой email уже зарегистрирован' });
+
+  const info = db.prepare('INSERT INTO users (name, email, password_hash) VALUES (?, ?, ?)')
+    .run(name, email, hashPassword(password));
+  const user = { id: info.lastInsertRowid, name, email, created_at: new Date().toISOString() };
+  const session = createSession(user.id);
+  setSessionCookie(res, session.token, session.expiresAt);
+  res.status(201).json({ user: publicUser(user) });
+});
+
+app.post('/api/login', (req, res) => {
+  const email = String(req.body.email || '').trim().toLowerCase();
+  const password = String(req.body.password || '');
+  const user = findUserByEmail(email);
+  if (!verifyUserPassword(user, password)) {
+    return res.status(401).json({ error: 'Неверный email или пароль' });
+  }
+  const session = createSession(user.id);
+  setSessionCookie(res, session.token, session.expiresAt);
+  res.json({ user: publicUser(user) });
+});
+
+app.post('/api/logout', (req, res) => {
+  destroySession(parseCookies(req)[COOKIE_NAME]);
+  clearSessionCookie(res);
+  res.json({ ok: true });
+});
+
+app.get('/api/me', (req, res) => {
+  const user = getSessionUser(req);
+  if (!user) return res.status(401).json({ error: 'Требуется вход' });
+  res.json({ user: publicUser(user) });
+});
+
+app.get('/api/me/orders', (req, res) => {
+  const user = getSessionUser(req);
+  if (!user) return res.status(401).json({ error: 'Требуется вход' });
+
+  const orders = db.prepare(`
+    SELECT id, total, status, created_at
+    FROM orders WHERE user_id = ?
+    ORDER BY id DESC LIMIT 50
+  `).all(user.id);
+
+  const itemStmt = db.prepare(`
+    SELECT oi.quantity, oi.price, a.id, a.slug, a.title, a.artist, a.cover
+    FROM order_items oi JOIN albums a ON a.id = oi.album_id
+    WHERE oi.order_id = ?
+    ORDER BY oi.id
+  `);
+
+  const statusLabels = { new: 'Новый', paid: 'Оплачен', shipped: 'Отправлен', done: 'Выполнен', cancelled: 'Отменён' };
+
+  res.json({
+    orders: orders.map(o => ({
+      id: o.id,
+      total: o.total,
+      status: o.status,
+      statusLabel: statusLabels[o.status] || o.status,
+      created_at: o.created_at,
+      items: itemStmt.all(o.id)
+    }))
+  });
+});
+
 
 app.get('/api/stats', (req, res) => {
   const albums = db.prepare('SELECT COUNT(*) AS c FROM albums').get().c;
@@ -167,10 +257,11 @@ app.post('/api/contacts', (req, res) => {
 });
 
 app.post('/api/orders', (req, res) => {
+  const user = getSessionUser(req);
   const customer = req.body.customer || {};
   const items = Array.isArray(req.body.items) ? req.body.items : [];
-  const name = String(customer.name || '').trim();
-  const email = String(customer.email || '').trim();
+  const name = String(customer.name || '').trim() || (user && user.name) || '';
+  const email = String(customer.email || '').trim() || (user && user.email) || '';
   const phone = String(customer.phone || '').trim();
   const address = String(customer.address || '').trim();
   if (!name) return res.status(400).json({ error: 'Укажите имя получателя' });
@@ -190,8 +281,8 @@ app.post('/api/orders', (req, res) => {
       total += album.price * qty;
       prepared.push({ id: album.id, title: album.title, quantity: qty, price: album.price });
     }
-    const info = db.prepare('INSERT INTO orders (customer_name, email, phone, address, total, status) VALUES (?, ?, ?, ?, ?, ?)')
-      .run(name, email, phone, address, total, 'new');
+    const info = db.prepare('INSERT INTO orders (customer_name, email, phone, address, total, status, user_id) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run(name, email, phone, address, total, 'new', user ? user.id : null);
     const orderId = info.lastInsertRowid;
     const itemStmt = db.prepare('INSERT INTO order_items (order_id, album_id, quantity, price) VALUES (?, ?, ?, ?)');
     const decStmt = db.prepare('UPDATE albums SET stock = stock - ? WHERE id = ? AND stock >= ?');
